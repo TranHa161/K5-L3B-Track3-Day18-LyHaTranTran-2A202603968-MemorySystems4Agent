@@ -5,7 +5,7 @@
 - Họ và tên: Lý Hà Trân Trân
 - MSSV: `2A202603968`
 - Link repo: https://github.com/TranHa161/K5-L3B-Track3-Day18-LyHaTranTran-2A202603968-MemorySystems4Agent
-- Commit code đã chạy: commit nộp bài cuối cùng trên `main` (ngay sau `a3a4eb4`), gồm bản sửa trích fact trong `lab/src/memory_store.py` và `lab/src/agent_advanced.py`, test cá nhân và log `lab/results/`. Toàn bộ log được sinh từ đúng mã nguồn trong commit này.
+- Commit code đã chạy: `b17dbc9` trên `main`, gồm bản sửa trích fact trong `lab/src/memory_store.py` và `lab/src/agent_advanced.py`, test cá nhân và log `lab/results/`. Toàn bộ log được sinh từ đúng mã nguồn trong commit này; các commit sau đó (nếu có) chỉ sửa báo cáo.
 - Môi trường: Windows 11, Python 3.15.2 (`.venv`), chỉ cài bộ offline (`pip install -r lab/config/requirements.txt`), không dùng API key.
 - Lệnh tái hiện (Git Bash, có `pipefail` để không che mã lỗi):
   ```bash
