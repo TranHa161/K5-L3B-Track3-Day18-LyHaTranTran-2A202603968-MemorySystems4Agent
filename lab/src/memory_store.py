@@ -27,6 +27,7 @@ _NOISE_MARKERS = (
     "đùa thôi",
     "chỉ là nơi đi họp",
     "đi họp",
+    "ra họp",
     "công tác",
     "du lịch",
     "tạm thời",
@@ -109,7 +110,10 @@ def _is_question(sentence: str) -> bool:
     if sentence.endswith("?"):
         return True
     lowered = sentence.casefold()
-    return any(marker in lowered for marker in _QUESTION_MARKERS)
+    if any(marker in lowered for marker in _QUESTION_MARKERS):
+        return True
+    # Câu hỏi/yêu cầu nhắc lại kết thúc bằng dấu chấm, ví dụ "mình nuôi con gì."
+    return re.search(r"(?<!\w)gì(?!\w)", lowered) is not None
 
 
 def _is_noise(sentence: str) -> bool:
@@ -122,8 +126,11 @@ def _extract_location(sentence: str) -> str | None:
     if not locations:
         return None
     lowered = sentence.casefold()
-    # Filter out locations that appear right after negation phrases
-    negations = ("không còn ở ", "không ở ", "rời ", "chuyển khỏi ")
+    # Câu dặn "đừng lấy X làm nơi ở" không khẳng định nơi ở.
+    if "đừng" in lowered:
+        return None
+    # Bỏ địa danh đứng sau cụm phủ định, nơi cũ hoặc lời nhắc lại.
+    negations = ("không còn ở ", "không ở ", "rời ", "chuyển khỏi ", "từ ", "nhắc ", "trước đó ")
     valid = []
     for loc, pos in locations:
         prefix = lowered[max(0, pos - 20) : pos]
@@ -144,20 +151,19 @@ def extract_profile_updates(message: str) -> dict[str, str]:
         if loc:
             updates["location"] = loc
 
+        # Tên phải gắn với ngôi thứ nhất ("mình tên là", "tên mình là") để không lấy
+        # nhầm tên thú cưng như "nuôi một bé corgi tên Bơ".
         name_match = re.search(
-            r"(?:mình|tôi|em|anh|chị)?\s*(?:tên là|tên)\s+([A-ZÀ-Ỹ][\wÀ-ỹ]*(?:\s+[A-ZÀ-Ỹ][\wÀ-ỹ]*){0,3})",
+            r"(?i:(?<!\w)(?:mình|tôi|em)\s+tên(?:\s+là)?|(?<!\w)tên\s+(?:của\s+)?(?:mình|tôi|em)\s+là)"
+            r"\s+([A-ZÀ-Ỹ][\wÀ-ỹ]*(?:\s+[A-ZÀ-Ỹ][\wÀ-ỹ]*){0,3})",
             sent,
         )
         if name_match:
             updates["name"] = normalize_text(name_match.group(1))
 
-        prof_match = re.search(
-            r"(?:làm nghề|nghề nghiệp là|công việc là|đang làm|hiện làm|(?:mình|tôi|em|anh|chị)\s+làm)\s+([^.,;!?]+)",
-            sent,
-            re.IGNORECASE,
-        )
-        if prof_match:
-            updates["profession"] = normalize_text(prof_match.group(1))
+        profession = _extract_profession(sent)
+        if profession:
+            updates["profession"] = profession
 
         drink_match = re.search(
             r"(?:thích uống|đồ uống yêu thích là|mê uống|hay uống)\s+([^.,;!?]+)",
@@ -184,22 +190,73 @@ def extract_profile_updates(message: str) -> dict[str, str]:
             updates["pet"] = normalize_text(pet_match.group(1))
 
         interest_match = re.search(
-            r"(?:quan tâm đến|thích tìm hiểu|đang học|mối quan tâm là)\s+([^.,;!?]+)",
+            r"(?:quan tâm(?:\s+nhiều)?\s+(?:đến|tới)|thích tìm hiểu|đang học(?:\s+thêm)?(?:\s+về)?|mối quan tâm là)"
+            r"\s+([^.;!?]+)",
             sent,
             re.IGNORECASE,
         )
         if interest_match:
             updates["interests"] = normalize_text(interest_match.group(1))
 
-        style_match = re.search(
-            r"(?:trả lời|phản hồi)\s+(ngắn gọn|chi tiết|súc tích|dễ hiểu)",
-            sent,
-            re.IGNORECASE,
-        )
-        if style_match:
-            updates["response_style"] = normalize_text(style_match.group(1))
+        style = _extract_response_style(sent)
+        if style:
+            updates["response_style"] = style
 
     return updates
+
+
+_PROFESSION_PATTERNS = (
+    # "mình làm X", "mình đang làm X", "và đang làm X", "mình làm nghề X"
+    r"(?<!\w)(?:mình|tôi|em|và)\s+(?:(?:vẫn|đang|hiện|giờ|hiện đang)\s+)*làm(?:\s+nghề)?\s+",
+    # "nghề nghiệp (hiện tại) (thì) (vẫn) là X", "nghề của mình vẫn là X"
+    r"(?<!\w)nghề(?:\s+nghiệp)?(?:\s+của\s+(?:mình|tôi|em))?(?:\s+hiện tại)?(?:\s+thì)?(?:\s+vẫn)?\s+là\s+",
+)
+_PROFESSION_STOP = re.compile(r"\s+(?:chứ|nhưng|nữa)(?!\w)|[.,;!?]", re.IGNORECASE)
+
+
+def _clean_profession(raw: str) -> str | None:
+    value = _PROFESSION_STOP.split(raw, maxsplit=1)[0]
+    value = normalize_text(value)
+    # "làm việc từ xa", "làm sạch data" không phải tên nghề.
+    if not value or value.casefold().startswith(("việc", "sạch", "gì")):
+        return None
+    return value
+
+
+def _extract_profession(sentence: str) -> str | None:
+    """Lấy nghề hiện tại; bỏ nghề bị phủ định ("không còn làm X") và ưu tiên "chuyển sang Y"."""
+    lowered = sentence.casefold()
+    candidates: list[tuple[int, str]] = []
+    for pattern in _PROFESSION_PATTERNS:
+        for match in re.finditer(pattern, sentence, re.IGNORECASE):
+            value = _clean_profession(sentence[match.end():])
+            if value:
+                candidates.append((match.start(), value))
+    # "không còn làm backend engineer nữa, giờ chuyển sang MLOps engineer"
+    if "làm" in lowered or "nghề" in lowered:
+        for match in re.finditer(r"chuyển sang\s+", sentence, re.IGNORECASE):
+            value = _clean_profession(sentence[match.end():])
+            if value:
+                candidates.append((match.start(), value))
+    return max(candidates)[1] if candidates else None
+
+
+def _extract_response_style(sentence: str) -> str | None:
+    """Ghép các mô tả style trong câu nói về cách trả lời, ví dụ "ngắn gọn, 3 bullet"."""
+    lowered = sentence.casefold()
+    if not any(k in lowered for k in ("trả lời", "phản hồi", "style")):
+        return None
+    found: list[tuple[int, str]] = []
+    for kw in ("ngắn gọn", "chi tiết", "súc tích", "dễ hiểu"):
+        pos = lowered.find(kw)
+        if pos >= 0:
+            found.append((pos, kw))
+    bullet = re.search(r"\d+\s+bullet", lowered)
+    if bullet:
+        found.append((bullet.start(), bullet.group(0)))
+    if not found:
+        return None
+    return ", ".join(kw for _, kw in sorted(found))
 
 
 def summarize_messages(messages: list[dict[str, str]], max_items: int = 6) -> str:

@@ -109,7 +109,7 @@ class AdvancedAgent:
 
         field_keywords = {
             "name": ("tên",),
-            "location": ("ở đâu", "sống", "nơi ở", "thành phố", "chuyển"),
+            "location": ("ở đâu", "sống", "nơi ở", "thành phố", "chuyển", "còn ở", "đang ở"),
             "profession": ("nghề", "công việc", "làm gì"),
             "response_style": ("style", "trả lời", "phong cách"),
             "favorite_drink": ("uống", "đồ uống"),
