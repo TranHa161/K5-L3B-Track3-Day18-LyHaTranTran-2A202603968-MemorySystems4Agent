@@ -152,7 +152,7 @@ def extract_profile_updates(message: str) -> dict[str, str]:
             updates["name"] = normalize_text(name_match.group(1))
 
         prof_match = re.search(
-            r"(?:làm nghề|nghề nghiệp là|công việc là|đang làm|hiện làm)\s+([^.,;!?]+)",
+            r"(?:làm nghề|nghề nghiệp là|công việc là|đang làm|hiện làm|(?:mình|tôi|em|anh|chị)\s+làm)\s+([^.,;!?]+)",
             sent,
             re.IGNORECASE,
         )
