@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import hashlib
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from vi_text import find_known_locations, normalize_text, split_sentences
 
 # Schema gợi ý (CHO SẴN): các field mà câu hỏi recall trong `lab/raw-data/` cần tới.
 # Không bắt buộc lưu đúng dạng key-value này (lưu câu khẳng định nguyên văn rồi truy xuất
@@ -17,109 +21,266 @@ PROFILE_FIELDS = {
     "pet": "Thú cưng",
 }
 
+_NOISE_MARKERS = (
+    "chỉ là câu đùa",
+    "nói đùa",
+    "đùa thôi",
+    "chỉ là nơi đi họp",
+    "đi họp",
+    "công tác",
+    "du lịch",
+    "tạm thời",
+    "ghé qua",
+)
+
+_QUESTION_MARKERS = (
+    "bao nhiêu",
+    "ở đâu",
+    "tên gì",
+    "làm nghề gì",
+    "thích gì",
+    "là gì",
+    "có nhớ",
+    "nhớ không",
+    "phải không",
+    "đúng không",
+)
+
 
 def estimate_tokens(text: str) -> int:
-    """TODO CP1: implement a simple token estimator.
-
-    Example idea:
-    - Strip whitespace
-    - Return 0 for empty text
-    - Approximate tokens from character count, e.g. len(text) / 4
-    """
-
-    raise NotImplementedError
+    """Estimate token count from stripped character length."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return 0
+    return (len(stripped) + 3) // 4
 
 
 @dataclass
 class UserProfileStore:
-    """Persistent storage for `User.md`.
-
-    TODO CP1:
-    - Map each user id to one markdown file
-    - Support read / write / edit operations
-    - Optionally expose helpers like `facts()` or `upsert_fact()`
-    """
+    """Persistent storage for `User.md`."""
 
     root_dir: Path
 
     def path_for(self, user_id: str) -> Path:
-        # TODO CP1: slugify or sanitize the user id before building the file path.
-        raise NotImplementedError
+        raw = (user_id or "").strip()
+        if not raw or "/" in raw or "\\" in raw or ".." in raw or ":" in raw:
+            raise ValueError(f"Unsafe user_id: {user_id!r}")
+
+        safe = re.sub(r"[^a-zA-Z0-9._-]", "_", raw)
+        if safe != raw:
+            digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+            safe = f"{safe}_{digest}"
+
+        root_resolved = self.root_dir.resolve()
+        target = (root_resolved / f"{safe}.md").resolve()
+        if not target.is_relative_to(root_resolved):
+            raise ValueError(f"Path escapes root_dir: {user_id!r}")
+        return target
 
     def read_text(self, user_id: str) -> str:
-        # TODO CP1: return file content or an empty default markdown profile.
-        raise NotImplementedError
+        path = self.path_for(user_id)
+        if not path.exists():
+            return ""
+        return path.read_text(encoding="utf-8")
 
     def write_text(self, user_id: str, content: str) -> Path:
-        # TODO CP1: write markdown to disk and return the file path.
-        raise NotImplementedError
+        path = self.path_for(user_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return path
 
     def edit_text(self, user_id: str, search_text: str, replacement: str) -> bool:
-        # TODO CP1: replace one occurrence inside User.md and return whether it changed.
-        raise NotImplementedError
+        if not search_text:
+            return False
+        content = self.read_text(user_id)
+        if search_text not in content:
+            return False
+        self.write_text(user_id, content.replace(search_text, replacement, 1))
+        return True
 
     def file_size(self, user_id: str) -> int:
-        # TODO CP1: return the current file size in bytes.
-        raise NotImplementedError
+        path = self.path_for(user_id)
+        if not path.exists():
+            return 0
+        return path.stat().st_size
+
+
+def _is_question(sentence: str) -> bool:
+    if sentence.endswith("?"):
+        return True
+    lowered = sentence.casefold()
+    return any(marker in lowered for marker in _QUESTION_MARKERS)
+
+
+def _is_noise(sentence: str) -> bool:
+    lowered = sentence.casefold()
+    return any(marker in lowered for marker in _NOISE_MARKERS)
+
+
+def _extract_location(sentence: str) -> str | None:
+    locations = find_known_locations(sentence)
+    if not locations:
+        return None
+    lowered = sentence.casefold()
+    # Filter out locations that appear right after negation phrases
+    negations = ("không còn ở ", "không ở ", "rời ", "chuyển khỏi ")
+    valid = []
+    for loc, pos in locations:
+        prefix = lowered[max(0, pos - 20) : pos]
+        if any(neg in prefix for neg in negations):
+            continue
+        valid.append(loc)
+    return valid[-1] if valid else None
 
 
 def extract_profile_updates(message: str) -> dict[str, str]:
-    """TODO CP1: convert raw user text into stable profile facts.
+    """Convert raw user text into stable profile facts."""
+    updates: dict[str, str] = {}
+    for sent in split_sentences(message):
+        if _is_question(sent) or _is_noise(sent):
+            continue
 
-    Field cần nhớ: xem `PROFILE_FIELDS` ở đầu file.
+        loc = _extract_location(sent)
+        if loc:
+            updates["location"] = loc
 
-    Không cần viết regex cho mọi cách nói. Hai hướng đều hợp lệ:
-    - đơn giản: giữ các câu khẳng định ổn định (bỏ câu hỏi) làm "ghi chú", recall bằng từ khoá
-    - có cấu trúc (bonus): tách thành field theo `PROFILE_FIELDS`
+        name_match = re.search(
+            r"(?:mình|tôi|em|anh|chị)?\s*(?:tên là|tên)\s+([A-ZÀ-Ỹ][\wÀ-ỹ]*(?:\s+[A-ZÀ-Ỹ][\wÀ-ỹ]*){0,3})",
+            sent,
+        )
+        if name_match:
+            updates["name"] = normalize_text(name_match.group(1))
 
-    Có thể dùng helper cho sẵn trong `vi_text.py`: `normalize_text()`, `split_sentences()`,
-    `find_known_locations()`.
+        prof_match = re.search(
+            r"(?:làm nghề|nghề nghiệp là|công việc là|đang làm|hiện làm)\s+([^.,;!?]+)",
+            sent,
+            re.IGNORECASE,
+        )
+        if prof_match:
+            updates["profession"] = normalize_text(prof_match.group(1))
 
-    Pseudocode:
-    1. Tách câu, bỏ câu hỏi.
-    2. Lấy fact từ câu khẳng định; cẩn thận với đính chính ("không còn...", "giờ chuyển sang...")
-       và nhiễu ("chỉ là câu đùa", "chỉ là nơi đi họp").
-    3. Return only the facts that are confidently present in the message.
-    """
+        drink_match = re.search(
+            r"(?:thích uống|đồ uống yêu thích là|mê uống|hay uống)\s+([^.,;!?]+)",
+            sent,
+            re.IGNORECASE,
+        )
+        if drink_match:
+            updates["favorite_drink"] = normalize_text(drink_match.group(1))
 
-    raise NotImplementedError
+        food_match = re.search(
+            r"(?:thích ăn|món ăn yêu thích là|món tủ là)\s+([^.,;!?]+)",
+            sent,
+            re.IGNORECASE,
+        )
+        if food_match:
+            updates["favorite_food"] = normalize_text(food_match.group(1))
+
+        pet_match = re.search(
+            r"(?:nuôi|thú cưng là)\s+(?:một\s+(?:con|chú|bé)\s+)?([^.,;!?]+)",
+            sent,
+            re.IGNORECASE,
+        )
+        if pet_match:
+            updates["pet"] = normalize_text(pet_match.group(1))
+
+        interest_match = re.search(
+            r"(?:quan tâm đến|thích tìm hiểu|đang học|mối quan tâm là)\s+([^.,;!?]+)",
+            sent,
+            re.IGNORECASE,
+        )
+        if interest_match:
+            updates["interests"] = normalize_text(interest_match.group(1))
+
+        style_match = re.search(
+            r"(?:trả lời|phản hồi)\s+(ngắn gọn|chi tiết|súc tích|dễ hiểu)",
+            sent,
+            re.IGNORECASE,
+        )
+        if style_match:
+            updates["response_style"] = normalize_text(style_match.group(1))
+
+    return updates
 
 
 def summarize_messages(messages: list[dict[str, str]], max_items: int = 6) -> str:
-    """TODO CP1: create a compact summary of older messages.
-
-    This can be heuristic text concatenation first.
-    Later, you can replace it with an LLM-based summary if desired.
-    """
-
-    raise NotImplementedError
+    """Create a compact summary of older messages."""
+    if not messages or max_items <= 0:
+        return ""
+    selected = messages[-max_items:]
+    lines = []
+    for msg in selected:
+        role = msg.get("role", "user")
+        content = normalize_text(msg.get("content", ""))
+        if len(content) > 100:
+            content = content[:97].rstrip() + "..."
+        if content:
+            lines.append(f"- {role}: {content}")
+    return "\n".join(lines)
 
 
 @dataclass
 class CompactMemoryManager:
-    """TODO CP1: implement compact memory for long threads.
-
-    Goal:
-    - Keep recent messages in full
-    - When the thread grows too large, move older content into a summary
-    - Track how many compactions happened for benchmarking
-    """
+    """Compact memory manager for long threads."""
 
     threshold_tokens: int
     keep_messages: int
     state: dict[str, dict[str, object]] = field(default_factory=dict)
 
+    def _ensure_thread(self, thread_id: str) -> dict[str, object]:
+        if thread_id not in self.state:
+            self.state[thread_id] = {
+                "messages": [],
+                "summary": "",
+                "compactions": 0,
+            }
+        return self.state[thread_id]
+
+    def _context_tokens(self, thread_state: dict[str, object]) -> int:
+        total = estimate_tokens(str(thread_state["summary"]))
+        for msg in thread_state["messages"]:  # type: ignore[union-attr]
+            total += estimate_tokens(msg.get("content", ""))
+        return total
+
     def append(self, thread_id: str, role: str, content: str) -> None:
-        # TODO CP1:
-        # 1. create thread state if missing
-        # 2. append the new message
-        # 3. trigger compaction if needed
-        raise NotImplementedError
+        thread_state = self._ensure_thread(thread_id)
+        messages: list[dict[str, str]] = thread_state["messages"]  # type: ignore[assignment]
+        messages.append({"role": role, "content": content})
+
+        if self._context_tokens(thread_state) > self.threshold_tokens and len(messages) > self.keep_messages:
+            if self.keep_messages > 0:
+                older = messages[: -self.keep_messages]
+                recent = messages[-self.keep_messages :]
+            else:
+                older = messages
+                recent = []
+
+            new_chunk = summarize_messages(older)
+            facts_found = []
+            for msg in older:
+                if msg.get("role") == "user":
+                    updates = extract_profile_updates(msg.get("content", ""))
+                    for k, v in updates.items():
+                        facts_found.append(f"- [fact] {k}: {v}")
+
+            prev_lines = [line for line in str(thread_state["summary"]).splitlines() if line.strip()]
+            fact_lines = [line for line in prev_lines if line.startswith("- [fact] ")]
+            other_lines = [line for line in prev_lines if not line.startswith("- [fact] ")]
+
+            for fl in facts_found:
+                if fl not in fact_lines:
+                    fact_lines.append(fl)
+
+            if new_chunk:
+                other_lines.extend(new_chunk.splitlines())
+
+            combined = fact_lines + other_lines[-4:]
+            thread_state["summary"] = "\n".join(combined)
+
+            thread_state["messages"] = recent
+            thread_state["compactions"] = int(thread_state["compactions"]) + 1
 
     def context(self, thread_id: str) -> dict[str, object]:
-        # TODO CP1: return per-thread state with keys like messages, summary, compactions.
-        raise NotImplementedError
+        return self._ensure_thread(thread_id)
 
     def compaction_count(self, thread_id: str) -> int:
-        # TODO CP1: return number of compactions for this thread.
-        raise NotImplementedError
+        return int(self._ensure_thread(thread_id)["compactions"])
